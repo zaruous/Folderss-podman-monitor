@@ -87,6 +87,11 @@ $t=([DateTimeOffset][regex]::Match($l.head,'(?m)^Date: (.+?)\s*$').Groups[1].Val
 $api=@{list=$l.body;stats=$s.body;now=$t}}}}}catch{$api=$null}
 ";
 
+        /// <summary>GPU. nvidia-smi 를 실행조차 못 하면(손상 등) 예외가 나므로 따로 잡아, 컨테이너 목록까지 못 보게 되지 않도록 경고로만 알린다.</summary>
+        internal const string PsGpu = @"if(Get-Command nvidia-smi -EA 0){try{$o=@(& " + NvidiaQuery + @" 2>&1|%{""$_""})
+if($LASTEXITCODE -eq 0){'" + GpuMark + @"';$o}else{""" + WarnMark + @" GPU 정보를 읽지 못했습니다: $($o|select -f 1)""}}catch{""" + WarnMark + @" GPU 정보를 읽지 못했습니다: $(""$_"" -replace '\s+',' ')""}}
+";
+
         const string PsCollect = PsApi + @"if($api){""" + NowMark + @" $($api.now)"";'" + PsMark + @"';$api.list;'" + StatsMark + @"';$api.stats}else{
 if(-not(Get-Command podman -EA 0)){'" + ErrMark + @" 서버에 podman 이 없습니다';exit}
 $r=Invoke-Podman ps -a --pod --format json
@@ -101,9 +106,7 @@ $m=Get-CimInstance Win32_OperatingSystem
 [Environment]::ProcessorCount
 '" + DiskMark + @"'
 Get-CimInstance Win32_LogicalDisk -Filter 'DriveType=3'|?{$_.Size}|%{$u=$_.Size-$_.FreeSpace;""$($_.DeviceID) $($_.Size) $u $($_.FreeSpace) $([int](100*$u/$_.Size))% $($_.DeviceID)\""}
-if(Get-Command nvidia-smi -EA 0){$o=@(& " + NvidiaQuery + @" 2>&1|%{""$_""})
-if($LASTEXITCODE -eq 0){'" + GpuMark + @"';$o}else{""" + WarnMark + @" GPU 정보를 읽지 못했습니다: $($o|select -f 1)""}}
-";
+" + PsGpu;
         // /proc/stat 자리: user nice system idle iowait irq softirq steal — 성능 카운터의 사용자·커널·유휴 시간(100ns 누적)을 넣는다.
         // load average 는 Windows 에 없어 내지 않는다.
 
@@ -127,6 +130,42 @@ if($rl -eq 'true' -and $cg -eq 'v1'){$m+=' (rootless + cgroup v1 이라 컨테�
         }
 
         public static string CollectFor(RemoteOs os) => os == RemoteOs.Windows ? PowerShell(PsCollect) : Collect;
+        // ---------- Windows 상주 조회 ----------
+        // 갱신마다 powershell 을 새로 띄우면 시작 비용이 조회보다 크다. 하나를 띄워 두고 표준 입력 한 줄마다 한 번씩 조회한다.
+        // 입력은 반드시 $input 으로 받는다: powershell.exe 는 표준 입력이 연결돼 있으면 스스로 읽어 $input 에 넣으므로,
+        // [Console]::OpenStandardInput() 등으로 직접 읽으면 줄을 빼앗겨 요청이 오지 않는다(-InputFormat None 도 소용없음).
+
+        /// <summary>상주 조회에서 응답 하나의 끝을 알리는 줄.</summary>
+        public const string EndMark = "@@END@@";
+        /// <summary>요청이 이만큼 없거나 조회 하나가 이보다 오래 걸리면 서버의 powershell 이 스스로 끝난다(가장 긴 갱신 주기 30초보다 길어야 한다).</summary>
+        public const int ResidentIdleSeconds = 90;
+
+        /// <summary>상주 powershell 을 띄우는 명령. 첫 입력 줄은 <see cref="ResidentBody"/>, 그다음부터는 한 줄이 조회 요청 하나다. 입력이 닫히면 끝난다.</summary>
+        public static string ResidentCommand { get; } = PowerShell(
+            "$i=0;$input|%{if($i++ -eq 0){. ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($_))))}else{. $serve}}");
+
+        /// <summary>상주 powershell 의 첫 입력 줄(base64). 명령줄 길이 제한을 피하려고 본문은 입력으로 보낸다.</summary>
+        public static string ResidentBody { get; } = BuildResidentBody(PsCollect, ResidentIdleSeconds);
+
+        /// <summary>
+        /// collect 를 요청마다 실행하는 본문. 감시용 runspace 가 기한이 지나면 프로세스를 끝낸다 —
+        /// Windows OpenSSH 는 연결이 끊겨도 자식 프로세스를 남길 수 있고, 조회가 멈추면 입력이 닫힌 것도 알 수 없기 때문이다.
+        /// </summary>
+        internal static string BuildResidentBody(string collect, int idleSeconds)
+        {
+            // exit 는 상주 프로세스까지 끝내므로 이번 조회만 끝내는 return 으로 바꾼다
+            var once = System.Text.RegularExpressions.Regex.Replace(collect, @";exit\b", ";return");
+            var body = "$collect={\n" + once + "\n}\n" +
+                "$w=[hashtable]::Synchronized(@{d=[DateTime]::UtcNow.AddSeconds(" + idleSeconds + ")})\n" +
+                "$dog=[powershell]::Create()\n" +
+                "$null=$dog.AddScript('param($w,$id)while($true){Start-Sleep 1;if([DateTime]::UtcNow -gt $w.d){[Diagnostics.Process]::GetProcessById($id).Kill()}}').AddArgument($w).AddArgument($PID)\n" +
+                "$null=$dog.BeginInvoke()\n" +
+                "$serve={$w.d=[DateTime]::UtcNow.AddSeconds(" + idleSeconds + ")\n" +
+                "try{& $collect}catch{\"" + ErrMark + " $_\"}\n" +
+                "$Error.Clear();'" + EndMark + "'}\n";
+            return Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(body.Replace("\r", "")));
+        }
+
         public static string ProbeFor(RemoteOs os) => os == RemoteOs.Windows ? PowerShell(PsProbe) : Probe;
 
         public const string ComposeProjectLabel = "com.docker.compose.project";

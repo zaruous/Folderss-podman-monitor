@@ -26,6 +26,7 @@ namespace PodmanMonitor.Ssh
 
     /// <summary>
     /// SSH 연결 하나를 유지하며 명령마다 exec 채널만 새로 연다. 끊기면 다음 명령 때 다시 연결한다.
+    /// 자주 되풀이하는 조회는 서버에 띄워 둔 프로세스 하나로 처리할 수 있다(<see cref="RequestAsync"/>).
     /// 서버 키는 ~/.ssh/known_hosts 와 일치해야 한다(먼저 ssh 로 한 번 접속해 두면 된다).
     /// </summary>
     public sealed class SshConnection : IDisposable
@@ -33,6 +34,12 @@ namespace PodmanMonitor.Ssh
         private readonly SemaphoreSlim _gate = new SemaphoreSlim(1, 1);
         private SshClient _client;
         private bool _disposed;
+
+        /// <summary>상주 프로세스가 이만큼 응답하면 새로 띄운다(오래 떠 있을 때 메모리가 느는 것을 막는다. 5초 주기면 1시간).</summary>
+        private const int MaxResidentRequests = 720;
+        private ResidentShell _resident;
+        /// <summary>이 연결에서는 상주 프로세스를 쓸 수 없다(띄워도 응답 없이 끝남).</summary>
+        private bool _residentUnusable;
 
         private readonly HostEntry _entry;
 
@@ -54,7 +61,20 @@ namespace PodmanMonitor.Ssh
             RunAsync(_ => command, timeout, ct);
 
         /// <summary>서버 셸 종류에 맞는 명령을 만들어 실행한다(연결·재연결 뒤에 고르므로 항상 지금 서버에 맞다).</summary>
-        public async Task<CommandResult> RunAsync(Func<RemoteOs, string> build, TimeSpan timeout, CancellationToken ct = default)
+        public Task<CommandResult> RunAsync(Func<RemoteOs, string> build, TimeSpan timeout, CancellationToken ct = default) =>
+            LockedAsync(() => RunCore(build, timeout), ct);
+
+        /// <summary>
+        /// 상주 프로세스에 요청 하나를 보낸다. 없거나 끝났으면 띄운다. Windows 가 아니거나 상주 프로세스를 쓸 수 없으면 fallback 을 한 번 실행한다.
+        /// </summary>
+        /// <param name="command">상주 프로세스를 띄우는 명령</param>
+        /// <param name="firstLine">띄운 직후 보낼 첫 줄</param>
+        /// <param name="endMark">응답의 끝을 알리는 줄</param>
+        public Task<CommandResult> RequestAsync(string command, string firstLine, string endMark, Func<RemoteOs, string> fallback,
+            TimeSpan timeout, CancellationToken ct = default) =>
+            LockedAsync(() => RequestCore(command, firstLine, endMark, fallback, timeout), ct);
+
+        private async Task<CommandResult> LockedAsync(Func<CommandResult> run, CancellationToken ct)
         {
             await _gate.WaitAsync(ct).ConfigureAwait(false);
             try
@@ -63,13 +83,13 @@ namespace PodmanMonitor.Ssh
                 {
                     try
                     {
-                        return RunCore(build, timeout);
+                        return run();
                     }
                     catch (Exception ex) when (!_disposed && (ex is SshConnectionException || ex is System.Net.Sockets.SocketException || ex is ObjectDisposedException))
                     {
                         // 끊긴 연결 — 한 번만 다시 연결해서 시도한다
                         DropClient();
-                        return RunCore(build, timeout);
+                        return run();
                     }
                 }, ct).ConfigureAwait(false);
             }
@@ -87,6 +107,38 @@ namespace PodmanMonitor.Ssh
             var output = cmd.Execute();
             return new CommandResult { ExitCode = cmd.ExitStatus ?? -1, Output = output, Error = cmd.Error };
         }
+
+        private CommandResult RequestCore(string command, string firstLine, string endMark, Func<RemoteOs, string> fallback, TimeSpan timeout)
+        {
+            EnsureConnected();
+            if (Os != RemoteOs.Windows || _residentUnusable) return RunCore(fallback, timeout);
+
+            if (_resident != null && (!_resident.IsAlive || _resident.Served >= MaxResidentRequests)) DropResident();
+            // 띄워 둔 것이 그사이 끝났을 수 있으므로(요청이 뜸하면 스스로 끝난다) 새로 띄워 한 번 더 해 본다
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                bool fresh = _resident == null;
+                try
+                {
+                    var shell = _resident ??= new ResidentShell(_client, command, firstLine);
+                    return shell.Request(endMark, timeout);
+                }
+                catch (Exception ex)
+                {
+                    // 살아 있는데 한 번도 응답하지 못했다 — 갱신마다 시간 초과를 되풀이하지 않게 다시 연결할 때까지 fallback 을 쓴다
+                    if (ex is TimeoutException && _resident?.Served == 0) _residentUnusable = true;
+                    DropResident();
+                    if (_disposed) throw new ObjectDisposedException(nameof(SshConnection));
+                    if (ex is TimeoutException) throw;                 // 서버가 느린 것 — 다시 해도 같으므로 다음 갱신에 맡긴다
+                    if (_client?.IsConnected != true) throw new SshConnectionException("SSH 연결이 끊겼습니다", ex); // LockedAsync 가 다시 연결한다
+                    if (fresh) break;                                  // 방금 띄운 것도 응답 없이 끝났다
+                }
+            }
+            _residentUnusable = true;
+            return RunCore(fallback, timeout);
+        }
+
+        private void DropResident() => Interlocked.Exchange(ref _resident, null)?.Dispose();
 
         private void EnsureConnected()
         {
@@ -143,11 +195,18 @@ namespace PodmanMonitor.Ssh
 
         private void DropClient()
         {
+            // 화면 스레드에서도 부른다: 입력만 먼저 닫아 서버 프로세스를 끝내고, 채널은 기다리지 않도록 연결을 끊은 뒤에 정리한다
+            var resident = Interlocked.Exchange(ref _resident, null);
+            resident?.CloseInput();
+            _residentUnusable = false;
             var c = _client;
             _client = null;
-            if (c == null) return;
-            try { if (c.IsConnected) c.Disconnect(); } catch { }
-            try { c.Dispose(); } catch { }
+            if (c != null)
+            {
+                try { if (c.IsConnected) c.Disconnect(); } catch { }
+                try { c.Dispose(); } catch { }
+            }
+            resident?.Dispose();
         }
 
         public void Dispose()
