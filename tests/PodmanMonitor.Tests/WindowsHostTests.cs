@@ -52,6 +52,60 @@ namespace PodmanMonitor.Tests
             Assert.Equal("5432→5432/tcp", x.Ports);              // IPv4·IPv6 와일드카드는 하나로
         }
 
+        // 파이프 API 로 읽은 출력(podman 6.2.0): 통계는 한 줄에 모두, Status 에는 건강 상태만 있다
+        static string ApiOutput(string health) =>
+            "@@NOW@@ 1798599454\n@@PS@@\n[" +
+            "{\"Id\":\"aa01\",\"Names\":[\"db\"],\"State\":\"running\",\"Status\":\"" + health + "\",\"StartedAt\":1798591723,\"ExitedAt\":1798591723,\"ExitCode\":0}," +
+            "{\"Id\":\"aa02\",\"Names\":[\"web\"],\"State\":\"running\",\"Status\":\"\",\"StartedAt\":1797582495,\"ExitedAt\":-62135596800,\"ExitCode\":0}," +
+            "{\"Id\":\"aa03\",\"Names\":[\"old\"],\"State\":\"exited\",\"Status\":\"\",\"StartedAt\":1797574913,\"ExitedAt\":1797575165,\"ExitCode\":137}," +
+            "{\"Id\":\"aa04\",\"Names\":[\"lost\"],\"State\":\"exited\",\"Status\":\"\",\"StartedAt\":1796283484,\"ExitedAt\":-62135596800,\"ExitCode\":0}," +
+            "{\"Id\":\"aa05\",\"Names\":[\"new\"],\"State\":\"created\",\"Status\":\"\",\"StartedAt\":-62135596800,\"ExitedAt\":-62135596800,\"ExitCode\":0}]\n" +
+            "@@STATS@@\n{\"Error\":null,\"Stats\":[{\"ContainerID\":\"aa01\",\"CPUNano\":5,\"SystemNano\":9,\"MemUsage\":100,\"MemLimit\":1000,\"PIDs\":3}," +
+            "{\"ContainerID\":\"aa02\",\"CPUNano\":6,\"SystemNano\":9,\"MemUsage\":200,\"MemLimit\":1000,\"PIDs\":4}]}\n" +
+            "@@HOST@@\ncpu 100 0 200 700 0 0 0 0\nMemTotal: 1000 kB\nMemAvailable: 500 kB\n12\n@@DISK@@\nC: 100 50 50 50% C:\\\n";
+
+        [Fact]
+        public void Build_ApiOutput_StatusLikePodmanPs()
+        {
+            var snap = new Collector().Build(ApiOutput("healthy"), DateTime.Now);
+            Assert.Equal(new[] { "Up 2 hours (healthy)", "Up 11 days", "Exited (137) 11 days ago", "Exited (0)", "created" },
+                snap.Containers.Select(c => c.Status));
+            Assert.Equal(new long[] { 100, 200, 0, 0, 0 }, snap.Containers.Select(c => c.MemUsed));
+            Assert.Equal(new[] { true, true, false, false, false }, snap.Containers.Select(c => c.HasStats));
+        }
+
+        [Fact]
+        public void ApiOutput_UnhealthyStillAlerts()
+        {
+            var c = new Collector();
+            var before = c.Build(ApiOutput("healthy"), DateTime.Now);
+            var after = c.Build(ApiOutput("unhealthy"), DateTime.Now);
+            Assert.Equal("db unhealthy", Assert.Single(AlertDetector.Detect(before, after)).Message);
+        }
+
+        [Theory]
+        [InlineData(0, "Less than a second")]
+        [InlineData(1, "1 second")]
+        [InlineData(59, "59 seconds")]
+        [InlineData(60, "About a minute")]
+        [InlineData(3540, "59 minutes")]
+        [InlineData(3600, "About an hour")]
+        [InlineData(63841, "18 hours")]
+        [InlineData(1016959, "11 days")]
+        [InlineData(3112368, "5 weeks")]
+        [InlineData(86400 * 90, "3 months")]
+        [InlineData(86400 * 800, "2 years")]
+        public void HumanDuration_LikePodman(long seconds, string expected) => Assert.Equal(expected, RemoteScript.HumanDuration(seconds));
+
+        [Fact]
+        public void Collect_Windows_ApiFirstThenCli()
+        {
+            var ps = Decode(RemoteScript.CollectFor(RemoteOs.Windows));
+            int api = ps.IndexOf("NamedPipeClientStream"), cli = ps.IndexOf("Invoke-Podman ps -a --pod");
+            Assert.True(api > 0 && cli > api);
+            Assert.Contains("podman-connections.json", ps); // 기본 연결과 같은 이름의 파이프만 쓴다
+        }
+
         [Fact]
         public void Scripts_AreEncodedPowerShell()
         {
