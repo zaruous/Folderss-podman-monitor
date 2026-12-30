@@ -14,7 +14,7 @@ namespace PodmanMonitor.Monitoring
     /// </summary>
     public static class RemoteScript
     {
-        const string PsMark = "@@PS@@", StatsMark = "@@STATS@@", HostMark = "@@HOST@@", DiskMark = "@@DISK@@", GpuMark = "@@GPU@@", ErrMark = "@@ERR@@", WarnMark = "@@WARN@@";
+        const string PsMark = "@@PS@@", StatsMark = "@@STATS@@", HostMark = "@@HOST@@", DiskMark = "@@DISK@@", GpuMark = "@@GPU@@", ErrMark = "@@ERR@@", WarnMark = "@@WARN@@", NowMark = "@@NOW@@";
 
         /// <summary>nvidia-smi 질의: GPU 마다 "index, name, 사용률%, 사용 MiB, 전체 MiB".</summary>
         const string NvidiaQuery = "nvidia-smi --query-gpu=index,name,utilization.gpu,memory.used,memory.total --format=csv,noheader,nounits";
@@ -66,11 +66,33 @@ $e=@($o|?{$_ -is [Management.Automation.ErrorRecord]}|%{""$_""});$s=@($o|?{$_ -i
 @{ok=($c -eq 0);code=$c;out=($s -join ""`n"");err=$e}}
 ";
 
-        const string PsCollect = @"if(-not(Get-Command podman -EA 0)){'" + ErrMark + @" 서버에 podman 이 없습니다';exit}
+        // 컨테이너 목록·통계는 podman machine 이 열어 둔 파이프(\\.\pipe\<기본 연결 이름>)의 API 로 읽는다 — podman.exe 를 두 번 띄우는 것보다 훨씬 가볍다.
+        // podman.exe 와 다른 컨테이너를 보지 않도록 podman 의 기본 연결과 이름이 같은 파이프만 쓴다.
+        // 파이프가 없거나 하나라도 실패하면 $api 가 비어 podman.exe 로 읽는다.
+        const string PsApi = @"function Invoke-Api($n,$path){$p=New-Object IO.Pipes.NamedPipeClientStream('.',$n,'InOut','Asynchronous')
+try{$p.Connect(1000)
+$b=[Text.Encoding]::ASCII.GetBytes(""GET /v4.0.0/libpod/containers/$path HTTP/1.0`r`nHost: d`r`n`r`n"");$p.Write($b,0,$b.Length)
+$k=(New-Object IO.StreamReader $p,([Text.Encoding]::UTF8)).ReadToEndAsync()
+if(-not $k.Wait(10000)){throw 'timeout'}
+$h,$d=$k.Result -split ""`r`n`r`n"",2
+if($h -notmatch '^HTTP/1\.\d 200 '){throw 'status'}
+@{head=$h;body=$d.Trim()}}finally{$p.Dispose()}}
+$api=$null
+try{if(-not $env:CONTAINER_HOST -and -not $env:CONTAINER_CONNECTION){
+$n=(Get-Content ""$env:APPDATA\containers\podman-connections.json"" -Raw -EA Stop|ConvertFrom-Json).Connection.Default
+if($n -and [IO.Directory]::GetFiles('\\.\pipe\') -contains ""\\.\pipe\$n""){
+$l=Invoke-Api $n 'json?all=true&pod=true';$s=Invoke-Api $n 'stats?stream=false'
+if($l.body[0] -eq '[' -and $s.body -match '^\{""Error"":null,'){
+$t=([DateTimeOffset][regex]::Match($l.head,'(?m)^Date: (.+?)\s*$').Groups[1].Value).ToUnixTimeSeconds()
+$api=@{list=$l.body;stats=$s.body;now=$t}}}}}catch{$api=$null}
+";
+
+        const string PsCollect = PsApi + @"if($api){""" + NowMark + @" $($api.now)"";'" + PsMark + @"';$api.list;'" + StatsMark + @"';$api.stats}else{
+if(-not(Get-Command podman -EA 0)){'" + ErrMark + @" 서버에 podman 이 없습니다';exit}
 $r=Invoke-Podman ps -a --pod --format json
 if($r.ok){'" + PsMark + @"';$r.out}else{""" + ErrMark + @" podman ps 실패: $(($r.err|select -f 3) -join ' ')""}
 $r=Invoke-Podman stats --no-stream --format '{{json .}}'
-if($r.ok){'" + StatsMark + @"';$r.out}else{$m=@($r.err|?{$_ -match 'error'})+$r.err|select -f 1;""" + WarnMark + @" 컨테이너 통계를 읽지 못했습니다: $m""}
+if($r.ok){'" + StatsMark + @"';$r.out}else{$m=@($r.err|?{$_ -match 'error'})+$r.err|select -f 1;""" + WarnMark + @" 컨테이너 통계를 읽지 못했습니다: $m""}}
 '" + HostMark + @"'
 $c=Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter ""Name='_Total'""
 ""cpu $($c.PercentUserTime) 0 $($c.PercentPrivilegedTime) $($c.PercentIdleTime) 0 0 0 0""
@@ -248,6 +270,8 @@ else{$o=Invoke-Podman $a $id;if($o.ok){$r='ok'}else{$r=""exit$($o.code)"";[Conso
         public sealed class Sections
         {
             public string ContainersJson;
+            /// <summary>서버 시각(유닉스 초). API 로 읽었을 때만 온다 — 가동 시간 문구를 만들 때 쓴다.</summary>
+            public long? Now;
             public List<string> StatsJson = new List<string>();
             public List<string> HostLines = new List<string>();
             public List<string> DiskLines = new List<string>();
@@ -268,7 +292,7 @@ else{$o=Invoke-Podman $a $id;if($o.ok){$r='ok'}else{$r=""exit$($o.code)"";[Conso
                 switch (current)
                 {
                     case PsMark: s.ContainersJson = string.Join("\n", buf).Trim(); break;
-                    case StatsMark: s.StatsJson.AddRange(lines); break; // 컨테이너마다 한 줄
+                    case StatsMark: s.StatsJson.AddRange(lines.SelectMany(ExpandStats)); break; // 컨테이너마다 한 줄(API 는 한 줄에 모두)
                     case HostMark: s.HostLines.AddRange(lines); break;
                     case DiskMark: s.DiskLines.AddRange(lines); break;
                     case GpuMark: s.GpuLines.AddRange(lines); break;
@@ -280,6 +304,11 @@ else{$o=Invoke-Podman $a $id;if($o.ok){$r='ok'}else{$r=""exit$($o.code)"";[Conso
             {
                 if (raw.StartsWith(ErrMark)) { s.Errors.Add(raw.Substring(ErrMark.Length).Trim()); continue; }
                 if (raw.StartsWith(WarnMark)) { s.Warnings.Add(raw.Substring(WarnMark.Length).Trim()); continue; }
+                if (raw.StartsWith(NowMark))
+                {
+                    if (long.TryParse(raw.Substring(NowMark.Length).Trim(), NumberStyles.Integer, CultureInfo.InvariantCulture, out var now)) s.Now = now;
+                    continue;
+                }
                 if (raw == PsMark || raw == StatsMark || raw == HostMark || raw == DiskMark || raw == GpuMark)
                 {
                     Flush();
@@ -292,10 +321,21 @@ else{$o=Invoke-Podman $a $id;if($o.ok){$r='ok'}else{$r=""exit$($o.code)"";[Conso
             return s;
         }
 
+        /// <summary>API 의 {"Error":null,"Stats":[…]} 는 컨테이너마다 하나로 나누고, podman stats 의 한 줄은 그대로 둔다.</summary>
+        static IEnumerable<string> ExpandStats(string line)
+        {
+            if (!line.StartsWith("{\"Error\":")) return new[] { line };
+            using var doc = JsonDocument.Parse(line);
+            return doc.RootElement.TryGetProperty("Stats", out var stats) && stats.ValueKind == JsonValueKind.Array
+                ? stats.EnumerateArray().Select(x => x.GetRawText()).ToList()
+                : new List<string>();
+        }
+
         // ---------- 컨테이너 ----------
 
-        /// <summary>podman ps -a --pod --format json. pod 의 infra 컨테이너는 뺀다(사용자가 띄운 것이 아니므로).</summary>
-        public static List<ContainerInfo> ParseContainers(string json)
+        /// <summary>podman ps -a --pod --format json. pod 의 infra 컨테이너는 뺀다(사용자가 띄운 것이 아니므로).
+        /// <paramref name="now"/>(서버 시각, 유닉스 초)가 있으면 API 응답이다 — Status 에 건강 상태만 들어 있어 podman ps 와 같은 문구를 만든다.</summary>
+        public static List<ContainerInfo> ParseContainers(string json, long? now = null)
         {
             var list = new List<ContainerInfo>();
             if (string.IsNullOrWhiteSpace(json)) return list;
@@ -315,7 +355,7 @@ else{$o=Invoke-Podman $a $id;if($o.ok){$r='ok'}else{$r=""exit$($o.code)"";[Conso
                     Name = names.FirstOrDefault() ?? id.Substring(0, Math.Min(12, id.Length)),
                     Image = Str(c, "Image"),
                     State = Str(c, "State"),
-                    Status = Str(c, "Status"),
+                    Status = now.HasValue ? FormatStatus(c, now.Value) : Str(c, "Status"),
                     Ports = FormatPorts(c),
                     Pod = Str(c, "PodName"),
                 };
@@ -328,6 +368,39 @@ else{$o=Invoke-Podman $a $id;if($o.ok){$r='ok'}else{$r=""exit$($o.code)"";[Conso
                 list.Add(info);
             }
             return list;
+        }
+
+        /// <summary>podman ps 의 상태 문구: "Up 2 hours (healthy)", "Exited (0) 5 weeks ago", 그 밖에는 상태 이름.</summary>
+        static string FormatStatus(JsonElement c, long now)
+        {
+            var state = Str(c, "State");
+            var health = Str(c, "Status");
+            long started = Long(c, "StartedAt"), exited = Long(c, "ExitedAt");
+            var text = state;
+            if (state == "running")
+                text = started > 0 ? "Up " + HumanDuration(now - started) : "Up";
+            else if (state == "exited" || state == "stopped")
+                // 종료 시각이 기록되지 않은 컨테이너는 0001년으로 온다(podman ps 는 "292 years ago"로 낸다) — 시각을 뺀다
+                text = $"Exited ({Long(c, "ExitCode")})" + (exited > 0 ? $" {HumanDuration(now - exited)} ago" : "");
+            return health == "" ? text : $"{text} ({health})";
+        }
+
+        /// <summary>podman(go-units HumanDuration)과 같은 경과 시간 표현.</summary>
+        internal static string HumanDuration(long seconds)
+        {
+            if (seconds < 1) return "Less than a second";
+            if (seconds == 1) return "1 second";
+            if (seconds < 60) return $"{seconds} seconds";
+            long minutes = seconds / 60;
+            if (minutes == 1) return "About a minute";
+            if (minutes < 60) return $"{minutes} minutes";
+            long hours = (seconds + 1800) / 3600;
+            if (hours == 1) return "About an hour";
+            if (hours < 48) return $"{hours} hours";
+            if (hours < 24 * 7 * 2) return $"{hours / 24} days";
+            if (hours < 24 * 30 * 2) return $"{hours / 24 / 7} weeks";
+            if (hours < 24 * 365 * 2) return $"{hours / 24 / 30} months";
+            return $"{seconds / 3600 / 24 / 365} years";
         }
 
         /// <summary>podman 포트: [{host_ip, container_port, host_port, range, protocol}]. 게시하지 않은 포트는 목록에 없다.</summary>

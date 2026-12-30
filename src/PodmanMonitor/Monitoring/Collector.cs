@@ -70,7 +70,7 @@ namespace PodmanMonitor.Monitoring
             snap.Gpus.AddRange(RemoteScript.ParseGpus(sec.GpuLines));
 
             // 컨테이너
-            var containers = RemoteScript.ParseContainers(sec.ContainersJson);
+            var containers = RemoteScript.ParseContainers(sec.ContainersJson, sec.Now);
             var stats = sec.StatsJson.Select(RemoteScript.ParseStats).Where(s => !string.IsNullOrEmpty(s.Id))
                 .ToDictionary(s => s.Id);
             foreach (var c in containers)

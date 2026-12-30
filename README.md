@@ -45,7 +45,8 @@ Folderss(플러그인) ──SSH 연결 1개 유지(SSH.NET)──▶ 서버 (�
 
 접속하면 먼저 `uname -s`를 실행해 봅니다. 되면 Linux(sh), 안 되면 Windows로 보고 같은 일을 하는 PowerShell 5.1 스크립트를 `powershell -EncodedCommand`로 보냅니다(cmd 한 줄 8191자 제한 안).
 
-- 컨테이너: `podman.exe`가 podman machine(WSL VM)에 붙으므로 JSON은 Linux와 같습니다. VM이 꺼져 있으면 podman 오류가 상태줄에 나옵니다(`podman machine start`).
+- 컨테이너: podman machine이 열어 둔 named pipe(`\\.\pipe\<기본 연결 이름>`)의 API로 목록·통계를 읽습니다. 갱신마다 `podman.exe`를 두 번 띄우지 않아 서버 CPU를 훨씬 적게 씁니다. 파이프가 없거나 읽지 못하면(기본 연결 이름과 같은 파이프가 없을 때, `CONTAINER_HOST`·`CONTAINER_CONNECTION`을 쓸 때 포함) `podman.exe ps`·`stats`로 읽습니다.
+- `podman.exe`는 podman machine(WSL VM)에 붙으므로 JSON은 Linux와 같습니다. VM이 꺼져 있으면 podman 오류가 상태줄에 나옵니다(`podman machine start`).
 - 호스트 CPU: 성능 카운터(`Win32_PerfRawData_PerfOS_Processor`)의 사용자·커널·유휴 시간 차이. iowait·load average는 없습니다.
 - 메모리·디스크: `Win32_OperatingSystem`, `Win32_LogicalDisk`(로컬 드라이브).
 - GPU: Windows 호스트의 `nvidia-smi`(드라이버에 포함). 멈춤 대비 시간 제한은 없습니다.
