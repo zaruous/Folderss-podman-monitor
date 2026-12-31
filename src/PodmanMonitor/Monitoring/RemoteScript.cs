@@ -94,9 +94,9 @@ if($LASTEXITCODE -eq 0){'" + GpuMark + @"';$o}else{""" + WarnMark + @" GPU 정�
 
         const string PsCollect = PsApi + @"if($api){""" + NowMark + @" $($api.now)"";'" + PsMark + @"';$api.list;'" + StatsMark + @"';$api.stats}else{
 if(-not(Get-Command podman -EA 0)){'" + ErrMark + @" 서버에 podman 이 없습니다';exit}
-$r=Invoke-Podman ps -a --pod --format json
+$r=try{Invoke-Podman ps -a --pod --format json}catch{@{err=""$_""}}
 if($r.ok){'" + PsMark + @"';$r.out}else{""" + ErrMark + @" podman ps 실패: $(($r.err|select -f 3) -join ' ')""}
-$r=Invoke-Podman stats --no-stream --format '{{json .}}'
+$r=try{Invoke-Podman stats --no-stream --format '{{json .}}'}catch{@{err=""$_""}}
 if($r.ok){'" + StatsMark + @"';$r.out}else{$m=@($r.err|?{$_ -match 'error'})+$r.err|select -f 1;""" + WarnMark + @" 컨테이너 통계를 읽지 못했습니다: $m""}}
 '" + HostMark + @"'
 $c=Get-CimInstance Win32_PerfRawData_PerfOS_Processor -Filter ""Name='_Total'""
@@ -155,7 +155,8 @@ if($rl -eq 'true' -and $cg -eq 'v1'){$m+=' (rootless + cgroup v1 이라 컨테�
         {
             // exit 는 상주 프로세스까지 끝내므로 이번 조회만 끝내는 return 으로 바꾼다
             var once = System.Text.RegularExpressions.Regex.Replace(collect, @";exit\b", ";return");
-            var body = "$collect={\n" + once + "\n}\n" +
+            // 한 문장이 실패해도(호스트·디스크 조회 등) 경고만 내고 다음 문장으로 넘어간다 — 없으면 $serve 의 try 때문에 조회 전체가 실패한다
+            var body = "$collect={\ntrap{\"" + WarnMark + " 서버 정보를 일부 읽지 못했습니다: $(\"$_\" -replace '\\s+',' ')\";continue}\n" + once + "\n}\n" +
                 "$w=[hashtable]::Synchronized(@{d=[DateTime]::UtcNow.AddSeconds(" + idleSeconds + ")})\n" +
                 "$dog=[powershell]::Create()\n" +
                 "$null=$dog.AddScript('param($w,$id)while($true){Start-Sleep 1;if([DateTime]::UtcNow -gt $w.d){[Diagnostics.Process]::GetProcessById($id).Kill()}}').AddArgument($w).AddArgument($PID)\n" +
@@ -524,8 +525,9 @@ else{$o=Invoke-Podman $a $id;if($o.ok){$r='ok'}else{$r=""exit$($o.code)"";[Conso
 
         public static HostInfo ParseHost(List<string> lines)
         {
+            // 읽지 못한 값은 비어 있다("MemTotal:  kB") — 0 으로 둔다
             long Kb(string key) => lines.Where(l => l.StartsWith(key + ":"))
-                .Select(l => long.Parse(l.Split(' ', StringSplitOptions.RemoveEmptyEntries)[1], CultureInfo.InvariantCulture) * 1024)
+                .Select(l => long.TryParse(l.Split(' ', StringSplitOptions.RemoveEmptyEntries).ElementAtOrDefault(1), NumberStyles.Integer, CultureInfo.InvariantCulture, out var v) ? v * 1024 : 0)
                 .FirstOrDefault();
             var load = lines.FirstOrDefault(l => l.Count(ch => ch == '/') == 1 && l.Split(' ').Length == 5);
             var cores = lines.LastOrDefault(l => int.TryParse(l, out _));

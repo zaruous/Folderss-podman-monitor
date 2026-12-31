@@ -38,8 +38,13 @@ namespace PodmanMonitor.Ssh
         /// <summary>상주 프로세스가 이만큼 응답하면 새로 띄운다(오래 떠 있을 때 메모리가 느는 것을 막는다. 5초 주기면 1시간).</summary>
         private const int MaxResidentRequests = 720;
         private ResidentShell _resident;
-        /// <summary>이 연결에서는 상주 프로세스를 쓸 수 없다(띄워도 응답 없이 끝남).</summary>
+        /// <summary>이 연결에서 상주 프로세스가 한 번이라도 응답했다 — 그 뒤의 실패는 일시적인 것으로 보고 다음 요청에서 다시 띄운다.</summary>
+        private bool _residentWorked;
+        /// <summary>이 연결에서는 상주 프로세스를 쓸 수 없다(한 번도 응답하지 못했거나, 서버가 채널을 하나만 허용한다).</summary>
         private bool _residentUnusable;
+        /// <summary>상주 프로세스를 닫은 뒤 서버가 그 채널을 정리할 때까지 기다려 주는 시간.</summary>
+        private static readonly TimeSpan ChannelReleaseWait = TimeSpan.FromSeconds(10);
+        private DateTime _residentDroppedAt;
 
         private readonly HostEntry _entry;
 
@@ -101,12 +106,32 @@ namespace PodmanMonitor.Ssh
 
         private CommandResult RunCore(Func<RemoteOs, string> build, TimeSpan timeout)
         {
-            EnsureConnected();
-            using var cmd = _client.CreateCommand(build(Os));
-            cmd.CommandTimeout = timeout;
-            var output = cmd.Execute();
-            return new CommandResult { ExitCode = cmd.ExitStatus ?? -1, Output = output, Error = cmd.Error };
+            while (true)
+            {
+                EnsureConnected();
+                try
+                {
+                    using var cmd = _client.CreateCommand(build(Os));
+                    cmd.CommandTimeout = timeout;
+                    var output = cmd.Execute();
+                    return new CommandResult { ExitCode = cmd.ExitStatus ?? -1, Output = output, Error = cmd.Error };
+                }
+                catch (SshException ex) when (IsChannelRefused(ex) && (_resident != null || DateTime.UtcNow - _residentDroppedAt < ChannelReleaseWait))
+                {
+                    // 명령은 아직 보내지 않았다. 상주 프로세스가 하나뿐인 채널을 쓰고 있으면(sshd 의 MaxSessions 1) 자리를 내주고 다시 차지하지 않는다
+                    if (_resident != null)
+                    {
+                        _residentUnusable = true;
+                        DropResident();
+                    }
+                    Thread.Sleep(200);
+                }
+            }
         }
+
+        /// <summary>서버가 채널을 더 열어 주지 않았다. SSH.NET 은 이 경우를 따로 구분하는 형식이 없어 문구로 본다.</summary>
+        private static bool IsChannelRefused(SshException ex) =>
+            ex.GetType() == typeof(SshException) && ex.Message.StartsWith("Failed to open a channel", StringComparison.Ordinal);
 
         private CommandResult RequestCore(string command, string firstLine, string endMark, Func<RemoteOs, string> fallback, TimeSpan timeout)
         {
@@ -121,12 +146,14 @@ namespace PodmanMonitor.Ssh
                 try
                 {
                     var shell = _resident ??= new ResidentShell(_client, command, firstLine);
-                    return shell.Request(endMark, timeout);
+                    var result = shell.Request(endMark, timeout);
+                    _residentWorked = true;
+                    return result;
                 }
                 catch (Exception ex)
                 {
                     // 살아 있는데 한 번도 응답하지 못했다 — 갱신마다 시간 초과를 되풀이하지 않게 다시 연결할 때까지 fallback 을 쓴다
-                    if (ex is TimeoutException && _resident?.Served == 0) _residentUnusable = true;
+                    if (ex is TimeoutException && !_residentWorked) _residentUnusable = true;
                     DropResident();
                     if (_disposed) throw new ObjectDisposedException(nameof(SshConnection));
                     if (ex is TimeoutException) throw;                 // 서버가 느린 것 — 다시 해도 같으므로 다음 갱신에 맡긴다
@@ -134,11 +161,17 @@ namespace PodmanMonitor.Ssh
                     if (fresh) break;                                  // 방금 띄운 것도 응답 없이 끝났다
                 }
             }
-            _residentUnusable = true;
+            if (!_residentWorked) _residentUnusable = true;
             return RunCore(fallback, timeout);
         }
 
-        private void DropResident() => Interlocked.Exchange(ref _resident, null)?.Dispose();
+        private void DropResident()
+        {
+            var resident = Interlocked.Exchange(ref _resident, null);
+            if (resident == null) return;
+            resident.Dispose();
+            _residentDroppedAt = DateTime.UtcNow;
+        }
 
         private void EnsureConnected()
         {
@@ -198,7 +231,7 @@ namespace PodmanMonitor.Ssh
             // 화면 스레드에서도 부른다: 입력만 먼저 닫아 서버 프로세스를 끝내고, 채널은 기다리지 않도록 연결을 끊은 뒤에 정리한다
             var resident = Interlocked.Exchange(ref _resident, null);
             resident?.CloseInput();
-            _residentUnusable = false;
+            _residentWorked = _residentUnusable = false;
             var c = _client;
             _client = null;
             if (c != null)

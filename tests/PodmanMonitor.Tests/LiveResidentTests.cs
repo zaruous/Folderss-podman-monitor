@@ -10,13 +10,16 @@ namespace PodmanMonitor.Tests
 {
     /// <summary>
     /// 상주 조회의 연결 쪽(SshConnection·ResidentShell)을 실제 Windows 서버로 확인한다. podman 은 쓰지 않는다.
-    /// PODMAN_MONITOR_LIVE_HOST(ssh 별칭)가 있을 때만 돈다.
+    /// PODMAN_MONITOR_LIVE_HOST(ssh 별칭)가 있을 때만 돈다. OneSession 시험은 sshd 가 MaxSessions 1 인 서버를
+    /// PODMAN_MONITOR_LIVE_HOST_ONE_SESSION 에 줄 때만 돈다.
     /// </summary>
     public class LiveResidentTests
     {
         static readonly string Host = Environment.GetEnvironmentVariable("PODMAN_MONITOR_LIVE_HOST");
 
-        static SshConnection Connect() => new SshConnection(new HostEntry { Name = Host, Host = Host });
+        static readonly string OneSessionHost = Environment.GetEnvironmentVariable("PODMAN_MONITOR_LIVE_HOST_ONE_SESSION");
+
+        static SshConnection Connect(string host = null) => new SshConnection(new HostEntry { Name = host ?? Host, Host = host ?? Host });
 
         static string Body(string script) => Convert.ToBase64String(Encoding.UTF8.GetBytes(script));
 
@@ -44,6 +47,47 @@ namespace PodmanMonitor.Tests
             Assert.Equal("ok", (await RequestAsync(ssh, body, 15)).Output.Trim());
             await Assert.ThrowsAsync<TimeoutException>(() => RequestAsync(ssh, body, 3));
             Assert.Equal("ok", (await RequestAsync(ssh, body, 15)).Output.Trim());
+        }
+
+        [Fact]
+        public async Task SlowTwiceAfterServing_ReturnsToResident()
+        {
+            if (string.IsNullOrEmpty(Host)) return;
+            using var ssh = Connect();
+            var ok = RemoteScript.BuildResidentBody("if($n){Start-Sleep 60}\n$script:n=1\n'ok'", 60);
+            var slow = RemoteScript.BuildResidentBody("Start-Sleep 60", 60);
+            Assert.Equal("ok", (await RequestAsync(ssh, ok, 30)).Output.Trim());
+            await Assert.ThrowsAsync<TimeoutException>(() => RequestAsync(ssh, ok, 3));
+            await Assert.ThrowsAsync<TimeoutException>(() => RequestAsync(ssh, slow, 3)); // 새로 띄운 것도 느리다
+            Assert.Equal("ok", (await RequestAsync(ssh, ok, 30)).Output.Trim());
+        }
+
+        [Fact]
+        public async Task StartFailsOnceAfterServing_ReturnsToResident()
+        {
+            if (string.IsNullOrEmpty(Host)) return;
+            using var ssh = Connect();
+            var once = RemoteScript.BuildResidentBody("if($n){[Environment]::Exit(3)}\n$script:n=1\n'ok'", 60);
+            Assert.Equal("ok", (await RequestAsync(ssh, once, 30)).Output.Trim());
+            // 떠 있던 것이 끝나고, 새로 띄운 것도 바로 끝난다 → 이번만 fallback
+            var failed = await ssh.RequestAsync("cmd /c exit 3", "x", RemoteScript.EndMark, _ => "echo fallback", TimeSpan.FromSeconds(30));
+            Assert.Equal("fallback", failed.Output.Trim());
+            Assert.Equal("ok", (await RequestAsync(ssh, once, 30)).Output.Trim());
+        }
+
+        [Fact]
+        public async Task OneSession_OtherCommandsWork()
+        {
+            if (string.IsNullOrEmpty(OneSessionHost)) return;
+            using var ssh = Connect(OneSessionHost);
+            var body = RemoteScript.BuildResidentBody("'ok'", 60);
+            Assert.Equal("ok", (await RequestAsync(ssh, body, 30)).Output.Trim());
+            // 상주 프로세스가 하나뿐인 채널을 쓰고 있어도 로그·조작은 되어야 하고, 그 뒤 갱신은 자리를 다시 차지하지 않는다
+            for (int i = 0; i < 2; i++)
+            {
+                Assert.Equal("log", (await ssh.RunAsync("echo log", TimeSpan.FromSeconds(30))).Output.Trim());
+                Assert.Equal("fallback", (await RequestAsync(ssh, body, 30)).Output.Trim());
+            }
         }
 
         [Fact]
