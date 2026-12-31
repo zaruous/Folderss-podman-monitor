@@ -34,7 +34,7 @@ Folderss(플러그인) ──SSH 연결 1개 유지(SSH.NET)──▶ 서버 (�
    nvidia-smi --query-gpu=… (있을 때만)         → GPU 사용률·메모리
 ```
 
-- **연결 재사용**: 창마다 SSH 연결 하나를 열어 두고, 갱신·로그·컨테이너 조작은 그 연결에서 채널만 새로 엽니다. 끊기면 다음 갱신 때 다시 연결합니다. 창을 닫으면 연결도 끊습니다.
+- **연결 재사용**: 창마다 SSH 연결 하나를 열어 두고, 갱신·로그·컨테이너 조작은 그 연결에서 채널만 새로 엽니다(Windows 서버의 갱신은 [채널도 하나를 계속 씁니다](#windows-서버)). 끊기면 다음 갱신 때 다시 연결합니다. 창을 닫으면 연결도 끊습니다.
 - **데몬 없음**: Podman은 소켓·데몬이 없어도 되므로 `podman.socket`을 켤 필요가 없습니다. podman 표준 오류(rootless 경고 등)는 JSON과 섞이지 않게 따로 받습니다.
 - **CPU %**: 직전 갱신과의 누적 CPU 시간 차이 ÷ 지난 시간으로 사용 코어 수를 구하고, 호스트 코어 수(`nproc`)로 나눠 **호스트 전체 = 100%** 기준으로 보여 줍니다(괄호 안은 사용 코어 수). 그래서 연결 직후 첫 갱신에는 CPU가 "측정 중"으로 나오고 두 번째부터 값이 나옵니다.
 - **GPU**: 서버에 `nvidia-smi`가 있을 때만 읽습니다(NVIDIA만, 호스트 전체 기준 — 컨테이너별 GPU 사용량은 보지 않습니다). 드라이버 문제로 멈추면 5초 뒤 끊고(`timeout`이 있을 때) 상태줄에 `⚠ GPU 정보를 읽지 못했습니다`가 나옵니다.
@@ -45,6 +45,7 @@ Folderss(플러그인) ──SSH 연결 1개 유지(SSH.NET)──▶ 서버 (�
 
 접속하면 먼저 `uname -s`를 실행해 봅니다. 되면 Linux(sh), 안 되면 Windows로 보고 같은 일을 하는 PowerShell 5.1 스크립트를 `powershell -EncodedCommand`로 보냅니다(cmd 한 줄 8191자 제한 안).
 
+- **갱신은 상주 `powershell` 하나로**: 갱신마다 새로 띄우면 시작 비용이 조회보다 커서, 창마다 하나를 띄워 두고 표준 입력으로 요청을 보내 `@@END@@`까지 읽습니다(메모리 약 110MB). 창을 닫거나 호스트를 바꾸면 입력이 닫혀 끝나고, 연결이 비정상으로 끊기거나 조회가 멈춰도 90초 안에 스스로 끝납니다(이때 조회가 실행한 `podman.exe`·`nvidia-smi`가 멈춰 있었다면 그 프로세스는 남을 수 있습니다). 720회마다 새로 띄웁니다. 띄울 수 없거나 띄운 뒤 첫 조회가 30초 안에 끝나지 않으면, 다시 연결할 때까지 갱신마다 실행하는 방식으로 바꿉니다. 한 번이라도 응답한 뒤의 실패는 일시적인 것으로 보고 다음 갱신에서 다시 띄웁니다. 상주 프로세스가 채널 하나를 계속 쓰므로, 채널을 하나만 허용하는 서버(sshd `MaxSessions 1`)에서는 로그·조작을 처음 할 때 상주 프로세스를 닫고 갱신마다 실행하는 방식으로 바꿉니다. 로그·조작·연결 시험은 그때그때 실행합니다.
 - 컨테이너: podman machine이 열어 둔 named pipe(`\\.\pipe\<기본 연결 이름>`)의 API로 목록·통계를 읽습니다. 갱신마다 `podman.exe`를 두 번 띄우지 않아 서버 CPU를 훨씬 적게 씁니다. 파이프가 없거나 읽지 못하면(기본 연결 이름과 같은 파이프가 없을 때, `CONTAINER_HOST`·`CONTAINER_CONNECTION`을 쓸 때 포함) `podman.exe ps`·`stats`로 읽습니다.
 - `podman.exe`는 podman machine(WSL VM)에 붙으므로 JSON은 Linux와 같습니다. VM이 꺼져 있으면 podman 오류가 상태줄에 나옵니다(`podman machine start`).
 - 호스트 CPU: 성능 카운터(`Win32_PerfRawData_PerfOS_Processor`)의 사용자·커널·유휴 시간 차이. iowait·load average는 없습니다.
@@ -125,7 +126,7 @@ tests/PodmanMonitor.UiTests/ ← 화면 시험 (Folderss 없이 zip을 불러 �
 
 ```powershell
 dotnet build src/PodmanMonitor          # → src/PodmanMonitor/bin/Debug/net8.0-windows/PodmanMonitor.zip
-dotnet test tests/PodmanMonitor.Tests   # 단위 시험
+dotnet test tests/PodmanMonitor.Tests   # 단위 시험 (PODMAN_MONITOR_LIVE_HOST 에 Windows 서버를 주면 상주 조회의 연결 시험까지)
 pwsh scripts/ui-test.ps1                # 화면 시험 (숨은 데스크톱)
 scripts\run-standalone.bat              # Folderss 없이 단독 실행 (빌드 후 창 띄움, 설정은 첫 실행 때 Folderss 쪽에서 복사)
 

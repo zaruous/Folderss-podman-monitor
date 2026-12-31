@@ -9,7 +9,7 @@ using PodmanMonitor.Ssh;
 namespace PodmanMonitor.Monitoring
 {
     /// <summary>
-    /// 갱신마다 원격 스크립트를 한 번 실행해 <see cref="Snapshot"/> 을 만들고, CPU 처럼 차이로 계산하는 값을 위해 직전 누적값을 기억한다.
+    /// 갱신마다 원격 조회를 한 번 해서(Linux 는 스크립트 실행, Windows 는 상주 powershell 에 요청) <see cref="Snapshot"/> 을 만들고, CPU 처럼 차이로 계산하는 값을 위해 직전 누적값을 기억한다.
     /// 추이 그래프용 이력도 여기서 쌓는다.
     /// </summary>
     public sealed class Collector
@@ -33,7 +33,8 @@ namespace PodmanMonitor.Monitoring
         public async Task<Snapshot> CollectAsync(SshConnection ssh, CancellationToken ct = default)
         {
             var sw = Stopwatch.StartNew();
-            var result = await ssh.RunAsync(RemoteScript.CollectFor, TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+            var result = await ssh.RequestAsync(RemoteScript.ResidentCommand, RemoteScript.ResidentBody, RemoteScript.EndMark,
+                RemoteScript.CollectFor, TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
             sw.Stop();
             var sec = RemoteScript.Split(result.Output);
             // 표시가 하나도 없으면 스크립트가 돌지 못한 것(셸이 다르거나 막힘) — 빈 목록으로 보이지 않게 이유를 알린다
